@@ -33,6 +33,10 @@ impl LatencyHistogram {
         self.samples.is_empty()
     }
 
+    pub fn merge(&mut self, other: &LatencyHistogram) {
+        self.samples.extend_from_slice(&other.samples);
+    }
+
     /// Nearest-rank percentile in microseconds. `p` is in `[0, 100]`.
     pub fn percentile(&self, p: f64) -> u64 {
         if self.is_empty() {
