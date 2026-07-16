@@ -33,6 +33,10 @@ impl LatencyHistogram {
         self.samples.is_empty()
     }
 
+    pub fn merge(&mut self, other: &LatencyHistogram) {
+        self.samples.extend_from_slice(&other.samples);
+    }
+
     /// Nearest-rank percentile in microseconds. `p` is in `[0, 100]`.
     pub fn percentile(&self, p: f64) -> u64 {
         if self.is_empty() {
@@ -72,7 +76,14 @@ impl StatsRegistry {
         self.per_service[slot] += 1;
     }
 
-    /// Number of distinct services observed this run.
+    pub fn merge(&mut self, other: &StatsRegistry) {
+        self.total += other.total;
+        self.sum_latency_us += other.sum_latency_us;
+        for i in 0..SERVICE_SLOTS {
+            self.per_service[i] += other.per_service[i];
+        }
+    }
+
     pub fn distinct_services(&self) -> usize {
         self.per_service.iter().filter(|&&c| c > 0).count()
     }
