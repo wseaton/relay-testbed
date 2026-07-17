@@ -14,18 +14,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, Result};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::mpsc;
 
 use crate::gen::{self, Rng};
 use crate::parse::{self, Level};
 use crate::stats::{LatencyHistogram, StatsRegistry};
 
-/// Depth of each bounded channel. Deep enough to smooth out short bursts
-/// without letting a slow consumer buffer unbounded work.
-const CHANNEL_DEPTH: usize = 1024;
+const CHANNEL_DEPTH: usize = 8192;
 
-/// A message as it enters the pipeline, stamped with the time it was created so
-/// the sink can measure end-to-end pipeline latency.
 pub struct RawMessage {
     pub seq: u64,
     pub producer: u32,
@@ -33,13 +29,6 @@ pub struct RawMessage {
     pub payload: String,
 }
 
-/// A raw message plus the acknowledgement handle its producer is waiting on.
-struct Envelope {
-    msg: RawMessage,
-    ack: oneshot::Sender<()>,
-}
-
-/// The output of the transform stage: a normalized, tagged view of a log line.
 pub struct ParsedRecord {
     pub producer: u32,
     pub seq: u64,
@@ -72,25 +61,11 @@ pub struct RunSummary {
     pub distinct_services: usize,
 }
 
-/// Send a message and wait for the worker to confirm it was handled before
-/// returning. Keeping producers and workers in step this way gives every
-/// message a clean, well-defined completion point.
-async fn send_and_confirm(tx: &mpsc::Sender<Envelope>, msg: RawMessage) -> Result<()> {
-    let (ack, ack_rx) = oneshot::channel();
-    tx.send(Envelope { msg, ack })
-        .await
-        .map_err(|_| anyhow!("worker channel closed"))?;
-    ack_rx.await.map_err(|_| anyhow!("worker dropped ack"))?;
-    Ok(())
-}
-
-/// One producer task: generate its slice of the workload and hand each message
-/// to a worker, sharding round-robin across the worker channels.
 async fn producer(
     id: u32,
     count: u64,
     base_seq: u64,
-    worker_txs: Arc<Vec<mpsc::Sender<Envelope>>>,
+    worker_txs: Arc<Vec<mpsc::Sender<RawMessage>>>,
     seed: u64,
 ) -> Result<()> {
     let mut rng = Rng::new(seed ^ (id as u64).wrapping_mul(0x9E37_79B9));
@@ -105,7 +80,10 @@ async fn producer(
             payload,
         };
         let target = (i as usize) % n;
-        send_and_confirm(&worker_txs[target], msg).await?;
+        worker_txs[target]
+            .send(msg)
+            .await
+            .map_err(|_| anyhow!("worker channel closed"))?;
     }
     Ok(())
 }
@@ -119,31 +97,30 @@ fn service_id_of(service: &str) -> u16 {
         .unwrap_or(0)
 }
 
-/// Normalize a raw message into a [`ParsedRecord`].
-///
-/// Besides the typed parse, this builds a human-readable summary and a set of
-/// per-field tags that downstream consumers use for grouping and filtering.
 fn transform(msg: &RawMessage) -> Result<ParsedRecord> {
     let rec = parse::parse(&msg.payload)?;
 
-    let raw = msg.payload.clone();
-    let mut tags = Vec::new();
-    for field in raw.split(';') {
-        let tag = format!("[{}]", field.trim().to_lowercase());
+    let mut tags = Vec::with_capacity(6);
+    for field in msg.payload.split(';') {
+        let trimmed = field.trim();
+        let mut tag = String::with_capacity(trimmed.len() + 2);
+        tag.push('[');
+        for c in trimmed.chars() {
+            for lc in c.to_lowercase() {
+                tag.push(lc);
+            }
+        }
+        tag.push(']');
         tags.push(tag);
     }
 
-    let mut summary = String::new();
+    use std::fmt::Write;
+    let mut summary = String::with_capacity(128);
+    let _ = write!(summary, "{}/{}/{} ::", rec.service, rec.level.as_str(), rec.code);
     for tag in &tags {
-        summary = format!("{summary}{tag} ");
+        summary.push(' ');
+        summary.push_str(tag);
     }
-    let summary = format!(
-        "{}/{}/{} :: {}",
-        rec.service,
-        rec.level.as_str(),
-        rec.code,
-        summary.trim()
-    );
 
     let service_id = service_id_of(&rec.service);
     Ok(ParsedRecord {
@@ -158,28 +135,18 @@ fn transform(msg: &RawMessage) -> Result<ParsedRecord> {
     })
 }
 
-/// One transform worker: pull envelopes, transform, fold into the shared
-/// registry, forward to the sink, and acknowledge the producer.
 async fn worker(
-    mut rx: mpsc::Receiver<Envelope>,
+    mut rx: mpsc::Receiver<RawMessage>,
     sink_tx: mpsc::Sender<ParsedRecord>,
-    registry: Arc<Mutex<StatsRegistry>>,
-) -> Result<()> {
-    while let Some(Envelope { msg, ack }) = rx.recv().await {
+) -> Result<StatsRegistry> {
+    let mut local_registry = StatsRegistry::new();
+    while let Some(msg) = rx.recv().await {
         let record = transform(&msg)?;
         let latency = record.latency_us;
-
-        let mut reg = registry.lock().await;
-        reg.record(&record, latency);
-        sink_tx
-            .send(record)
-            .await
-            .map_err(|_| anyhow!("sink channel closed"))?;
-        drop(reg);
-
-        let _ = ack.send(());
+        local_registry.record(&record, latency);
+        sink_tx.send(record).await.map_err(|_| anyhow!("sink channel closed"))?;
     }
-    Ok(())
+    Ok(local_registry)
 }
 
 /// The sink: record per-message latency and count what came through.
@@ -202,17 +169,15 @@ async fn sink(mut rx: mpsc::Receiver<ParsedRecord>) -> LatencyHistogram {
     hist
 }
 
-/// Run the whole pipeline to completion and return its summary.
 pub async fn run(config: Config) -> Result<RunSummary> {
-    let registry = Arc::new(Mutex::new(StatsRegistry::new()));
     let (sink_tx, sink_rx) = mpsc::channel::<ParsedRecord>(CHANNEL_DEPTH);
 
     let mut worker_txs = Vec::with_capacity(config.workers as usize);
     let mut worker_handles = Vec::with_capacity(config.workers as usize);
     for _ in 0..config.workers {
-        let (tx, rx) = mpsc::channel::<Envelope>(CHANNEL_DEPTH);
+        let (tx, rx) = mpsc::channel::<RawMessage>(CHANNEL_DEPTH);
         worker_txs.push(tx);
-        let handle = tokio::spawn(worker(rx, sink_tx.clone(), Arc::clone(&registry)));
+        let handle = tokio::spawn(worker(rx, sink_tx.clone()));
         worker_handles.push(handle);
     }
     drop(sink_tx);
@@ -245,21 +210,20 @@ pub async fn run(config: Config) -> Result<RunSummary> {
     for handle in producer_handles {
         handle.await??;
     }
-    // Producers are done; closing the worker channels lets the workers finish.
     drop(worker_txs);
 
+    let mut merged_registry = StatsRegistry::new();
     for handle in worker_handles {
-        handle.await??;
+        let local_reg = handle.await??;
+        merged_registry.merge(&local_reg);
     }
 
     let hist = sink_handle.await?;
     let elapsed = start.elapsed();
     tracing::debug!(recorded = hist.len(), "pipeline drained");
 
-    let reg = registry.lock().await;
-    let distinct_services = reg.distinct_services();
-    let total = reg.total;
-    drop(reg);
+    let distinct_services = merged_registry.distinct_services();
+    let total = merged_registry.total;
 
     let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
     let throughput = if elapsed.as_secs_f64() > 0.0 {
