@@ -20,6 +20,10 @@ impl LatencyHistogram {
         Self::default()
     }
 
+    pub fn with_capacity(cap: usize) -> Self {
+        Self { samples: Vec::with_capacity(cap) }
+    }
+
     #[inline]
     pub fn record(&mut self, micros: u64) {
         self.samples.push(micros);
@@ -64,12 +68,19 @@ impl StatsRegistry {
         Self::default()
     }
 
-    /// Fold one processed record into the aggregate counters.
     pub fn record(&mut self, rec: &ParsedRecord, latency_us: u64) {
         self.total += 1;
         self.sum_latency_us += latency_us as u128;
         let slot = (rec.service_id as usize) % SERVICE_SLOTS;
         self.per_service[slot] += 1;
+    }
+
+    pub fn merge(&mut self, total: u64, sum_latency: u128, per_service: &[u64; SERVICE_SLOTS]) {
+        self.total += total;
+        self.sum_latency_us += sum_latency;
+        for (slot, count) in per_service.iter().enumerate() {
+            self.per_service[slot] += count;
+        }
     }
 
     /// Number of distinct services observed this run.
