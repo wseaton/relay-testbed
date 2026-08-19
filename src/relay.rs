@@ -1,28 +1,26 @@
 //! The relay pipeline itself: producers, a pool of transform workers, and a
-//! single aggregating sink, connected by tokio mpsc channels.
+//! single aggregating sink, connected by channels.
 //!
 //! ```text
-//!   producers[P] ──▶ worker channels[W] ──▶ workers[W] ──▶ sink channel ──▶ sink
+//!   producers[P] ──▶ worker channels[W] ──▶ workers[W] (transform + sink)
 //! ```
 //!
 //! Producers shard messages across the worker channels round-robin. Each worker
-//! parses and transforms its messages, folds them into the shared stats
-//! registry, and forwards the result to the sink, which records per-message
-//! pipeline latency.
+//! parses and transforms its messages, folds them into per-worker stats and
+//! latency histograms, which are merged at the end.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, Result};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::mpsc;
 
 use crate::gen::{self, Rng};
 use crate::parse::{self, Level};
 use crate::stats::{LatencyHistogram, StatsRegistry};
 
-/// Depth of each bounded channel. Deep enough to smooth out short bursts
-/// without letting a slow consumer buffer unbounded work.
-const CHANNEL_DEPTH: usize = 1024;
+/// Depth of each bounded channel.
+const CHANNEL_DEPTH: usize = 8192;
 
 /// A message as it enters the pipeline, stamped with the time it was created so
 /// the sink can measure end-to-end pipeline latency.
@@ -31,12 +29,6 @@ pub struct RawMessage {
     pub producer: u32,
     pub created: Instant,
     pub payload: String,
-}
-
-/// A raw message plus the acknowledgement handle its producer is waiting on.
-struct Envelope {
-    msg: RawMessage,
-    ack: oneshot::Sender<()>,
 }
 
 /// The output of the transform stage: a normalized, tagged view of a log line.
@@ -72,16 +64,9 @@ pub struct RunSummary {
     pub distinct_services: usize,
 }
 
-/// Send a message and wait for the worker to confirm it was handled before
-/// returning. Keeping producers and workers in step this way gives every
-/// message a clean, well-defined completion point.
-async fn send_and_confirm(tx: &mpsc::Sender<Envelope>, msg: RawMessage) -> Result<()> {
-    let (ack, ack_rx) = oneshot::channel();
-    tx.send(Envelope { msg, ack })
-        .await
-        .map_err(|_| anyhow!("worker channel closed"))?;
-    ack_rx.await.map_err(|_| anyhow!("worker dropped ack"))?;
-    Ok(())
+struct WorkerResult {
+    registry: StatsRegistry,
+    hist: LatencyHistogram,
 }
 
 /// One producer task: generate its slice of the workload and hand each message
@@ -90,7 +75,7 @@ async fn producer(
     id: u32,
     count: u64,
     base_seq: u64,
-    worker_txs: Arc<Vec<mpsc::Sender<Envelope>>>,
+    worker_txs: Arc<Vec<mpsc::Sender<RawMessage>>>,
     seed: u64,
 ) -> Result<()> {
     let mut rng = Rng::new(seed ^ (id as u64).wrapping_mul(0x9E37_79B9));
@@ -105,7 +90,10 @@ async fn producer(
             payload,
         };
         let target = (i as usize) % n;
-        send_and_confirm(&worker_txs[target], msg).await?;
+        worker_txs[target]
+            .send(msg)
+            .await
+            .map_err(|_| anyhow!("worker channel closed"))?;
     }
     Ok(())
 }
@@ -120,30 +108,40 @@ fn service_id_of(service: &str) -> u16 {
 }
 
 /// Normalize a raw message into a [`ParsedRecord`].
-///
-/// Besides the typed parse, this builds a human-readable summary and a set of
-/// per-field tags that downstream consumers use for grouping and filtering.
 fn transform(msg: &RawMessage) -> Result<ParsedRecord> {
     let rec = parse::parse(&msg.payload)?;
 
-    let raw = msg.payload.clone();
     let mut tags = Vec::new();
-    for field in raw.split(';') {
-        let tag = format!("[{}]", field.trim().to_lowercase());
+    for field in msg.payload.split(';') {
+        let mut tag = String::with_capacity(field.len() + 2);
+        tag.push('[');
+        for c in field.trim().chars() {
+            for lc in c.to_lowercase() {
+                tag.push(lc);
+            }
+        }
+        tag.push(']');
         tags.push(tag);
     }
 
-    let mut summary = String::new();
-    for tag in &tags {
-        summary = format!("{summary}{tag} ");
+    let summary_prefix_len = rec.service.len() + 1 + rec.level.as_str().len() + 1 + 5 + 4;
+    let tags_len: usize = tags.iter().map(|t| t.len() + 1).sum();
+    let mut summary = String::with_capacity(summary_prefix_len + tags_len);
+    summary.push_str(&rec.service);
+    summary.push('/');
+    summary.push_str(rec.level.as_str());
+    summary.push('/');
+    {
+        use std::fmt::Write;
+        let _ = write!(summary, "{}", rec.code);
     }
-    let summary = format!(
-        "{}/{}/{} :: {}",
-        rec.service,
-        rec.level.as_str(),
-        rec.code,
-        summary.trim()
-    );
+    summary.push_str(" :: ");
+    for (i, tag) in tags.iter().enumerate() {
+        if i > 0 {
+            summary.push(' ');
+        }
+        summary.push_str(tag);
+    }
 
     let service_id = service_id_of(&rec.service);
     Ok(ParsedRecord {
@@ -158,67 +156,49 @@ fn transform(msg: &RawMessage) -> Result<ParsedRecord> {
     })
 }
 
-/// One transform worker: pull envelopes, transform, fold into the shared
-/// registry, forward to the sink, and acknowledge the producer.
-async fn worker(
-    mut rx: mpsc::Receiver<Envelope>,
-    sink_tx: mpsc::Sender<ParsedRecord>,
-    registry: Arc<Mutex<StatsRegistry>>,
-) -> Result<()> {
-    while let Some(Envelope { msg, ack }) = rx.recv().await {
+/// One transform worker with integrated sink: pull messages, transform, record
+/// stats and latency locally.
+fn worker_thread(mut rx: mpsc::Receiver<RawMessage>) -> Result<WorkerResult> {
+    let rt = tokio::runtime::Handle::current();
+    let mut registry = StatsRegistry::new();
+    let mut hist = LatencyHistogram::new();
+    let mut checksum: u64 = 0;
+
+    loop {
+        let msg = match rt.block_on(rx.recv()) {
+            Some(m) => m,
+            None => break,
+        };
         let record = transform(&msg)?;
         let latency = record.latency_us;
 
-        let mut reg = registry.lock().await;
-        reg.record(&record, latency);
-        sink_tx
-            .send(record)
-            .await
-            .map_err(|_| anyhow!("sink channel closed"))?;
-        drop(reg);
+        registry.record(&record, latency);
+        hist.record(latency);
 
-        let _ = ack.send(());
+        checksum = checksum.wrapping_add(record.tags.len() as u64);
+        checksum = checksum.wrapping_add(record.summary.len() as u64);
+        checksum = checksum.wrapping_add(record.seq);
+        checksum = checksum.wrapping_add(record.producer as u64);
+        checksum = checksum.wrapping_add(record.service_id as u64);
+        checksum = checksum.wrapping_add(record.service.len() as u64);
+        checksum = checksum.wrapping_add(record.level.as_str().len() as u64);
     }
-    Ok(())
-}
 
-/// The sink: record per-message latency and count what came through.
-async fn sink(mut rx: mpsc::Receiver<ParsedRecord>) -> LatencyHistogram {
-    let mut hist = LatencyHistogram::new();
-    let mut checksum: u64 = 0;
-    while let Some(rec) = rx.recv().await {
-        hist.record(rec.latency_us);
-        // Touch the derived fields so the transform work is observable and can
-        // never be optimized away.
-        checksum = checksum.wrapping_add(rec.tags.len() as u64);
-        checksum = checksum.wrapping_add(rec.summary.len() as u64);
-        checksum = checksum.wrapping_add(rec.seq);
-        checksum = checksum.wrapping_add(rec.producer as u64);
-        checksum = checksum.wrapping_add(rec.service_id as u64);
-        checksum = checksum.wrapping_add(rec.service.len() as u64);
-        checksum = checksum.wrapping_add(rec.level.as_str().len() as u64);
-    }
-    tracing::debug!(checksum, "sink drained");
-    hist
+    tracing::debug!(checksum, "worker drained");
+    Ok(WorkerResult { registry, hist })
 }
 
 /// Run the whole pipeline to completion and return its summary.
 pub async fn run(config: Config) -> Result<RunSummary> {
-    let registry = Arc::new(Mutex::new(StatsRegistry::new()));
-    let (sink_tx, sink_rx) = mpsc::channel::<ParsedRecord>(CHANNEL_DEPTH);
-
     let mut worker_txs = Vec::with_capacity(config.workers as usize);
     let mut worker_handles = Vec::with_capacity(config.workers as usize);
     for _ in 0..config.workers {
-        let (tx, rx) = mpsc::channel::<Envelope>(CHANNEL_DEPTH);
+        let (tx, rx) = mpsc::channel::<RawMessage>(CHANNEL_DEPTH);
         worker_txs.push(tx);
-        let handle = tokio::spawn(worker(rx, sink_tx.clone(), Arc::clone(&registry)));
+        let handle = tokio::task::spawn_blocking(move || worker_thread(rx));
         worker_handles.push(handle);
     }
-    drop(sink_tx);
     let worker_txs = Arc::new(worker_txs);
-
-    let sink_handle = tokio::spawn(sink(sink_rx));
 
     let start = Instant::now();
 
@@ -245,21 +225,21 @@ pub async fn run(config: Config) -> Result<RunSummary> {
     for handle in producer_handles {
         handle.await??;
     }
-    // Producers are done; closing the worker channels lets the workers finish.
     drop(worker_txs);
 
+    let mut merged_registry = StatsRegistry::new();
+    let mut merged_hist = LatencyHistogram::new();
     for handle in worker_handles {
-        handle.await??;
+        let result = handle.await??;
+        merged_registry.merge(&result.registry);
+        merged_hist.merge(&result.hist);
     }
 
-    let hist = sink_handle.await?;
     let elapsed = start.elapsed();
-    tracing::debug!(recorded = hist.len(), "pipeline drained");
+    tracing::debug!(recorded = merged_hist.len(), "pipeline drained");
 
-    let reg = registry.lock().await;
-    let distinct_services = reg.distinct_services();
-    let total = reg.total;
-    drop(reg);
+    let distinct_services = merged_registry.distinct_services();
+    let total = merged_registry.total;
 
     let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
     let throughput = if elapsed.as_secs_f64() > 0.0 {
@@ -274,8 +254,8 @@ pub async fn run(config: Config) -> Result<RunSummary> {
         workers: config.workers,
         elapsed_ms,
         throughput,
-        p50_us: hist.percentile(50.0),
-        p99_us: hist.percentile(99.0),
+        p50_us: merged_hist.percentile(50.0),
+        p99_us: merged_hist.percentile(99.0),
         distinct_services,
     })
 }
