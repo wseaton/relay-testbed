@@ -1,0 +1,8 @@
+[net]
+offline = true
+
+[registries.crates-io]
+replace-with = "local"
+
+[source.local]
+local-registry = "/sandbox/workspace/local-registry"
